@@ -47,7 +47,13 @@ Function Append-HashTable
     {
         foreach ($prop in $Source.Keys)
         {
-            $Target.Add(($PropertyNamePrefix + $prop), $Source[$prop])
+            $key = $PropertyNamePrefix + $prop
+            # details can contain a name we already added, like description. Keep both values
+            if ($Target.ContainsKey($key))
+            {
+                $key = $PropertyNamePrefix + "details_" + $prop
+            }
+            $Target.Add($key, $Source[$prop])
         }
     }
     else
@@ -66,7 +72,7 @@ Function Append-HashTable
 
 
 $fileTime = (Get-Date).ToString("yyyy-MM-dd_HHmmss")
-$baseFileName = ($JsonFile.split('\') | Select-Object -Last 1) -split '\.' | Select-Object -First 1
+$baseFileName = [IO.Path]::GetFileName($JsonFile) -split '\.' | Select-Object -First 1
 $OutputCSVFile = "$($OutputFolder)\Report_$($baseFileName)_GeneratedOn_$($fileTime)_$($PSCmdlet.ParameterSetName).csv"
 
 if ($Detailed)
@@ -94,13 +100,13 @@ switch ($PSCmdlet.ParameterSetName)
     {
         # successful exports. Filtering on ProvisioningStatusInfo:Status=Success includes non-changes
         "Filtering for successful exports" | Write-Host
-        $logObj = $logObj | where { $_['provisioningSteps'] | where { $_['provisioningStepType'] -in "export" -and $_['status'] -in "success" } }
+        $logObj = @($logObj | where { $_['provisioningSteps'] | where { $_['provisioningStepType'] -in "export" -and $_['status'] -in "success" } })
     }
     'Failures'
     {
         # failures
         "Filtering for failures" | Write-Host
-        $logObj = $logObj | where {$_['provisioningStatusInfo']['status'] -in "failure" }
+        $logObj = @($logObj | where {$_['provisioningStatusInfo']['status'] -in "failure" })
     }
 }
 "Number of items to process: $($logObj.Count)" | Write-Host
@@ -133,7 +139,7 @@ for ($i = 0; $i -lt $logObj.Count; $i++)
         # *****
 
         # prep hashTable with known fields on all objects
-        $updateHT = [System.Collections.Hashtable]::new(200)
+        $updateHT = [System.Collections.Hashtable]::new(200, [StringComparer]::OrdinalIgnoreCase)
         $updateHT.Add("id", $logObj[$i]['id'])
         if ($logObj[$i]['activityDateTime'] -is [DateTime])
         {
@@ -153,7 +159,7 @@ for ($i = 0; $i -lt $logObj.Count; $i++)
         $updateHT.Add("targetSystemDisplayName", $logObj[$i]['targetSystem']['displayName'])
         $updateHT.Add("initiatedByDisplayName", $logObj[$i]['initiatedBy']['displayName'])
         $updateHT.Add("provisioningStatusInfoStatus", $logObj[$i]['provisioningStatusInfo']['status'])
-        $updateHT.Add("reportableIdentifier", $logObj[$i]['provisioningSteps'].Where({$_['provisioningStepType'] -in "export", "matching", "processing" -and $null -ne $_['details']['ReportableIdentifier']})[0]['details']['ReportableIdentifier'])
+        $updateHT.Add("reportableIdentifier", $logObj[$i]['provisioningSteps'].Where({$_['provisioningStepType'] -in "export", "matching", "processing", "scoping" -and $null -ne $_['details']['ReportableIdentifier']}).ForEach({$_['details']['ReportableIdentifier']})[0])
 
         # if AllRecords or Failures selected, include failure details
         switch ($PSCmdlet.ParameterSetName)
@@ -171,7 +177,12 @@ for ($i = 0; $i -lt $logObj.Count; $i++)
                     $updateHT.Add("provisioningStatusInfo_recommendedAction", $logObj[$i]['provisioningStatusInfo']['errorInformation']['recommendedAction'])
 
                     # not sure if there can be multiple failed steps. Would seem unlikely. Why continue after one step failed?
-                    $failedStep = $logObj[$i]['provisioningSteps'].Where({$_['status'] -in "failure", "warning"})[0]
+                    # a warning can come before the failure, so look for a failure first
+                    $failedStep = $logObj[$i]['provisioningSteps'].Where({$_['status'] -in "failure"})[0]
+                    if ($null -eq $failedStep)
+                    {
+                        $failedStep = $logObj[$i]['provisioningSteps'].Where({$_['status'] -in "warning"})[0]
+                    }
                     $updateHT.Add("provisioningSteps_Status", $failedStep['status'])
                     $updateHT.Add("provisioningSteps_name", $failedStep['name'])
                     $updateHT.Add("provisioningSteps_provisioningStepType", $failedStep['provisioningStepType'])
@@ -206,26 +217,53 @@ for ($i = 0; $i -lt $logObj.Count; $i++)
         }
 
         # add modified properties
-        # Entra always logs accountDisabled with a null oldValue, whether or not the value actually changed, so it is ignored when deciding whether this entry represents a real change
-		$realChange = $false
+        # Entra always logs accountDisabled with a null oldValue, whether or not the value actually changed,
+        # so it is ignored when deciding whether this entry represents a real change
+        $realChange = $false
+
+        # Collect target values from every matching step. There can be more than one, and the first can be empty.
+        # @{} ignores case, so employeeType and EmployeeType are treated as the same attribute
+        $targetDetails = @{}
+        foreach ($step in $logObj[$i]['provisioningSteps'].Where({$_['provisioningStepType'] -in "matching" -and $_['name'] -in "EntryImport", "EntryImportByMatchingProperty", "EntryImportByJoiningProperty"}))
+        {
+            if ($null -eq $step['details'])
+            {
+                continue
+            }
+            foreach ($name in $step['details'].Keys)
+            {
+                # ReportableIdentifier on its own doesn't prove the target's attribute values were logged
+                if ($name -ne "ReportableIdentifier" -and -not $targetDetails.ContainsKey($name) -and -not [string]::IsNullOrEmpty([string]$step['details'][$name]))
+                {
+                    $targetDetails[$name] = $step['details'][$name]
+                }
+            }
+        }
+
         foreach ($property in $logObj[$i]['modifiedProperties'])
         {
-			if ($property['displayName'] -notin "accountDisabled")
-			{
-				$realChange = $true
-			}
             $targetValue = $null
             # If old value is null, use target value from provisioning steps. Else leave null so oldValue will be used
             if ($null -eq $property['oldValue'])
             {
-                if ($logObj[$i]['provisioningSteps'].Where({$_['provisioningStepType'] -in "matching" -and $_['name'] -in "EntryImport", "EntryImportByMatchingProperty", "EntryImportByJoiningProperty"}).Count -gt 0)
-                {
-                    $targetDetails = $logObj[$i]['provisioningSteps'].Where({$_['provisioningStepType'] -in "matching" -and $_['name'] -in "EntryImport", "EntryImportByMatchingProperty", "EntryImportByJoiningProperty"})[0]['details']
-                    if ($null -ne $targetDetails -and $null -ne $targetDetails[$property['displayName']])
-                    {
-                        $targetValue = $targetDetails[$property['displayName']]
-                    }
-                }
+                $targetValue = $targetDetails["$($property['displayName'])"]
+            }
+
+            # "Flow null values" logs oldValue=null, newValue="" on every run, even if the target is already empty.
+            # Only ignore it when a matching step has target data, but no value for the attribute.
+            $alreadyEmpty = $null -eq $property['oldValue'] -and
+                [string]::IsNullOrEmpty($property['newValue']) -and
+                $targetDetails.Count -gt 0 -and
+                [string]::IsNullOrEmpty([string]$targetValue)
+
+            # Some attributes, like proxyAddresses, are logged even when the value is the same.
+            # Case-sensitive, because SMTP: and smtp: mean different things.
+            $previousValue = if ($null -ne $property['oldValue']) { $property['oldValue'] } else { $targetValue }
+            $sameValue = $null -ne $previousValue -and [string]$previousValue -ceq [string]$property['newValue']
+
+            if ($property['displayName'] -notin "accountDisabled" -and -not $alreadyEmpty -and -not $sameValue)
+            {
+                $realChange = $true
             }
 
             # determine whether to use oldValue or targetValue
@@ -260,14 +298,14 @@ for ($i = 0; $i -lt $logObj.Count; $i++)
                 $updateHT.Add("$($property['displayName'])_updatedValue", $property['newValue'])
             }
         }
-		# records with no modifiedProperties, or only accountDisabled, report no real change
-		$updateHT.Add("changesExcludingAccountDisabled", $realChange)
+        # records with no modifiedProperties, or only accountDisabled, clears of already-empty attributes and/or unchanged values, report no real change
+        $updateHT.Add("changesExcludingAccountDisabled", $realChange)
     }
     catch
     {
-        "Error parsing record #$($i) with unique id: $($logObj[$i]['id'])" | Write-Host
-        $_ | Write-Host
-        "Skipping and continuing on" | Write-Host
+        "Error parsing record #$($i) with unique id: $($logObj[$i]['id'])" | Write-Host -ForegroundColor Red
+        $_ | Write-Host -ForegroundColor Red
+        "Skipping and continuing on" | Write-Host -ForegroundColor Red
         continue
     }
     $totalProcessedItems.Add([PSCustomObject]$updateHT)
@@ -337,7 +375,14 @@ foreach ($key in $totalOldNewColumns | sort)
 if ($totalProcessedItems.Count -gt 0)
 {
     "Number of items to export to CSV: $($totalProcessedItems.Count)" | Write-Host
-    $totalProcessedItems | select -Property ($totalColumns.Keys -join ',').Split(',') | Export-Csv -Path $OutputCSVFile -NoTypeInformation -Encoding UTF8
+    #$totalProcessedItems | select -Property ($totalColumns.Keys -join ',').Split(',') | Export-Csv -Path $OutputCSVFile -NoTypeInformation -Encoding UTF8
+    # account for attribute names like emails[type eq "work"].value where [...] can be read like a wildcard with select-object
+    $totalProcessedItems | ForEach-Object {
+        $row = [ordered]@{}
+        foreach ($column in $totalColumns.Keys) { $row[$column] = $_.PSObject.Properties[$column].Value }
+        [PSCustomObject]$row
+    } | Export-Csv -Path $OutputCSVFile -NoTypeInformation -Encoding UTF8
+    "Generated file: $($OutputCSVFile)" | Write-Host
 }
 else
 {
@@ -358,4 +403,3 @@ else
 }
 
 [System.GC]::Collect()
-
